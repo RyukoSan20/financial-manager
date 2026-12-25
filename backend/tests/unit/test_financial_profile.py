@@ -355,6 +355,23 @@ def test_the_timeline_holds_the_next_thirty_days(client, reader):
             assert when >= today - timedelta(days=1), point
 
 
+@pytest.mark.parametrize("today,paid,expected", [
+    (date(2026, 12, 25), date(2026, 12, 1), "2027-01-01"),  # 30 days on is still December
+    (date(2026, 12, 25), date(2026, 12, 25), "2026-12-25"),
+    (date(2026, 11, 26), date(2026, 10, 31), "2026-11-30"),  # a short month pays on its last day
+    (date(2027, 2, 10), date(2027, 1, 31), "2027-02-28"),
+    (date(2027, 1, 30), date(2027, 1, 29), "2027-02-28"),
+])
+def test_the_next_payday_is_never_behind_today(reader, session, today, paid, expected):
+    from app.models.transaction import Transaction
+    from app.services.financial_profile import _timeline_30_days
+
+    session.query(Transaction).filter(Transaction.type == "income").update({"date": paid})
+    session.commit()
+    points = _timeline_30_days(session, 1, today=today)
+    assert [p["date"] for p in points if p["kind"] == "payday"] == [expected]
+
+
 def test_the_timeline_shows_the_week_behind(client, reader, session):
     """A reader who spent this week sees it on the line.
 

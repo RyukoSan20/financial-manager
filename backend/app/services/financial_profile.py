@@ -26,6 +26,7 @@ does have.
 
 from __future__ import annotations
 
+import calendar
 import logging
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional
@@ -222,10 +223,16 @@ def _timeline_30_days(
         days = [r.date.day for r in income_rows if r.date]
         if days:
             payday_day = days[0]
-            payday = today.replace(day=min(payday_day, 28))
+
+            def in_month(first: date) -> date:
+                last = calendar.monthrange(first.year, first.month)[1]
+                return first.replace(day=min(payday_day, last))
+
+            month = today.replace(day=1)
+            payday = in_month(month)
             if payday < today:
-                payday = payday + timedelta(days=30)
-                payday = payday.replace(day=min(payday_day, 28))
+                # The first of next month, whatever the month's length.
+                payday = in_month((month + timedelta(days=32)).replace(day=1))
             if payday <= horizon:
                 points.append(
                     {

@@ -136,8 +136,8 @@ def reader(session):
         account_id=1,
         type="income",
         amount=5000000.0,
-        description="Gaji November",
-        date=date(2026, 11, 1),
+        description="Gaji",
+        date=date.today().replace(day=1),  # the analysis reads the current month
         category_id=1,
     ))
     session.add(Transaction(
@@ -146,7 +146,7 @@ def reader(session):
         type="expense",
         amount=45000.0,
         description="Indomie Goreng",
-        date=date(2026, 11, 3),
+        date=date.today().replace(day=1),
         category_id=6,
     ))
     session.commit()
