@@ -43,6 +43,53 @@ def calculate_next_occurrence(rule: RecurringRule, from_date: date = None) -> da
         return from_date + timedelta(days=30)
 
 
+def _write_occurrence(db: Session, rule: RecurringRule, account: Account, due: date) -> bool:
+    """Write the rows of one due day and move the balances. False when that day already exists."""
+    exists = db.query(Transaction.id).filter(
+        Transaction.user_id == rule.user_id,
+        Transaction.recurring_rule_id == rule.id,
+        Transaction.date == due,
+    ).first()
+    if exists:
+        return False
+
+    amount = Decimal(str(rule.amount))
+    common = dict(
+        user_id=rule.user_id,
+        category_id=rule.category_id,
+        amount=amount,
+        currency=rule.currency or "IDR",
+        notes=f"{rule.notes or ''} [Recurring:{rule.id}]".strip(),
+        date=due,
+        is_recurring=True,
+        recurring_rule_id=rule.id,
+    )
+    income = rule.type == "income"
+    account.balance += amount if income else -amount
+    db.add(Transaction(
+        account_id=account.id,
+        type="income" if income else "expense",
+        description=rule.description or "Recurring transaction",
+        **common,
+    ))
+
+    if rule.type == "transfer" and rule.to_account_id:
+        to_account = db.query(Account).filter(
+            Account.id == rule.to_account_id,
+            Account.user_id == rule.user_id
+        ).first()
+        if not to_account:
+            raise ValueError("destination account not found")
+        to_account.balance += amount
+        db.add(Transaction(
+            account_id=to_account.id,
+            type="income",
+            description=f"Transfer from {account.name}",
+            **common,
+        ))
+    return True
+
+
 def process_due_recurring_rules(force_today: bool = False, user_id: int = None):
     """
     Process all due recurring rules and auto-generate transactions.
@@ -77,107 +124,47 @@ def process_due_recurring_rules(force_today: bool = False, user_id: int = None):
         results["processed"] = len(due_rules)
         
         for rule in due_rules:
+            rule_id = rule.id
             try:
-                # Skip if next_occurrence hasn't arrived yet (unless force_today for manual trigger)
-                if rule.next_occurrence > today and not force_today:
+                if not rule.auto_generate and not force_today:
                     results["skipped"] += 1
-                    results["details"].append(f"Rule {rule.id}: Not due yet (next: {rule.next_occurrence})")
+                    results["details"].append(f"Rule {rule_id}: Automatic generation is off")
                     continue
-                # Check if account exists and belongs to user
-                if not rule.account_id:
-                    results["details"].append(f"Rule {rule.id}: No account assigned, skipping")
-                    continue
-                    
+
+                due = rule.next_occurrence or rule.start_date
+                if due > today:
+                    if not force_today:
+                        results["skipped"] += 1
+                        results["details"].append(f"Rule {rule_id}: Not due yet (next: {due})")
+                        continue
+                    due = today  # "Process Now" on a rule that is not due
+
                 account = db.query(Account).filter(
                     Account.id == rule.account_id,
                     Account.user_id == rule.user_id
                 ).first()
-                
                 if not account:
-                    results["details"].append(f"Rule {rule.id}: Account not found, skipping")
+                    results["details"].append(f"Rule {rule_id}: Account not found, skipping")
                     continue
-                
-                # Check if transaction already exists for this rule + date
-                # Use a marker in notes to identify auto-generated transactions
-                existing = db.query(Transaction).filter(
-                    Transaction.user_id == rule.user_id,
-                    Transaction.notes.like(f"%[Recurring:{rule.id}]%"),
-                    Transaction.date == today
-                ).first()
-                
-                if existing:
-                    results["details"].append(f"Rule {rule.id}: Transaction already exists for today")
-                else:
-                    # Determine transaction type and adjust amount
-                    amount = Decimal(str(rule.amount))
-                    
-                    if rule.type == "expense":
-                        # Expense decreases account balance
-                        account.balance -= amount
-                        transaction_type = "expense"
-                    elif rule.type == "income":
-                        # Income increases account balance
-                        account.balance += amount
-                        transaction_type = "income"
-                    elif rule.type == "transfer":
-                        # Transfer: expense from source, income to destination
-                        account.balance -= amount
-                        transaction_type = "expense"
-                        
-                        # Handle destination account
-                        if rule.to_account_id:
-                            to_account = db.query(Account).filter(
-                                Account.id == rule.to_account_id,
-                                Account.user_id == rule.user_id
-                            ).first()
-                            if to_account:
-                                to_account.balance += amount
-                    else:
-                        transaction_type = "expense"
-                    
-                    # Create transaction
-                    transaction = Transaction(
-                        user_id=rule.user_id,
-                        account_id=rule.account_id,
-                        category_id=rule.category_id,
-                        amount=amount,
-                        type=transaction_type,
-                        description=rule.description or "Recurring transaction",
-                        notes=f"{rule.notes or ''} [Recurring:{rule.id}]".strip(),
-                        date=today,
-                        auto_generated=True
-                    )
-                    db.add(transaction)
-                    
-                    # For transfers, also create the income transaction
-                    if rule.type == "transfer" and rule.to_account_id:
-                        income_transaction = Transaction(
-                            user_id=rule.user_id,
-                            account_id=rule.to_account_id,
-                            category_id=rule.category_id,
-                            amount=amount,
-                            type="income",
-                            description=f"Transfer from {account.name}",
-                            notes=f"{rule.notes or ''} [Recurring:{rule.id}]".strip(),
-                            date=today,
-                            auto_generated=True
-                        )
-                        db.add(income_transaction)
-                    
-                    # Update next_occurrence
-                    rule.next_occurrence = calculate_next_occurrence(rule, today)
-                    
-                    db.commit()
-                    results["created"] += 1
-                    results["details"].append(
-                        f"Rule {rule.id}: Created transaction {amount} {rule.type} - next: {rule.next_occurrence}"
-                    )
-                    
+
+                # Every missed day is written on the day it was due, so a
+                # scheduler that was down does not lose or move anything.
+                # One commit per rule: all of its days, or none of them.
+                created = 0
+                while due <= today and not (rule.end_date and due > rule.end_date):
+                    if _write_occurrence(db, rule, account, due):
+                        created += 1
+                    due = calculate_next_occurrence(rule, due)
+                rule.next_occurrence = due
+                db.commit()
+                results["created"] += created
+                results["details"].append(f"Rule {rule_id}: {created} created - next: {due}")
+
             except Exception as e:
-                results["errors"] += 1
-                results["details"].append(f"Rule {rule.id}: Error - {str(e)}")
                 db.rollback()
-        
+                results["errors"] += 1
+                results["details"].append(f"Rule {rule_id}: Error - {str(e)}")
+
     except Exception as e:
         results["error"] = str(e)
     finally:
